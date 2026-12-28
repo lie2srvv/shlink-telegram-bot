@@ -31,7 +31,7 @@ Load the `.env` file however you prefer (e.g. `python-dotenv`, `docker-compose e
 Run:
 
 ```bash
-python shlink.py
+python bot.py
 ```
 
 ## Configuration
@@ -48,4 +48,4 @@ python shlink.py
 ## Notes
 
 - `users.json`, `files.json`, and `slugs.json` are created automatically in the working directory to persist the whitelist, uploaded files, and link ownership.
-- `MAX_FILE_SIZE` (50 MB by default) applies to non-admin users; edit the constant in `shlink.py` to change it.
+- `MAX_FILE_SIZE` (50 MB by default) applies to non-admin users; edit the constant in `bot.py` to change it.
