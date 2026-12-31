@@ -6,13 +6,16 @@ import re
 import string
 import uuid
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
 import aiohttp
+import segno
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -298,6 +301,52 @@ def expiry_keyboard(is_admin_user: bool, prefix: str = "exp") -> InlineKeyboardM
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
+
+def qr_keyboard(slug: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="QR-код", callback_data=f"qr_{slug}"),
+    ]])
+
+
+def make_qr_png(short_url: str) -> bytes:
+    """Encode the short URL locally, with a quiet zone and lossless PNG."""
+    out = BytesIO()
+    segno.make_qr(short_url, error="m").save(
+        out, kind="png", scale=12, border=4, dark="#000000", light="#ffffff"
+    )
+    return out.getvalue()
+
+
+@dp.callback_query(F.data.startswith("qr_"))
+async def cb_qr(call: CallbackQuery):
+    user_id = call.from_user.id
+    slug = call.data[3:]
+    # Generated slugs are 6–7 lowercase alphanumerics. Never accept arbitrary API paths.
+    if not is_allowed(user_id) or not re.fullmatch(r"[a-z0-9]{6,7}", slug):
+        await call.answer("Ссылка недоступна.", show_alert=True)
+        return
+    if get_slug_owner(slug) != user_id:
+        await call.answer("QR-код доступен только владельцу ссылки.", show_alert=True)
+        return
+
+    try:
+        info = await asyncio.wait_for(get_short_link_info(slug), timeout=5)
+        if info is None or _is_expired(info):
+            await call.answer("Ссылка удалена или истекла.", show_alert=True)
+            return
+        short_url = info.get("shortUrl") or f"{SHLINK_DOMAIN.rstrip('/')}/{slug}"
+        # Recheck ownership after the network request in case the link was deleted.
+        if get_slug_owner(slug) != user_id or not is_allowed(user_id):
+            await call.answer("Ссылка недоступна.", show_alert=True)
+            return
+        png = BufferedInputFile(make_qr_png(short_url), filename=f"qr-{slug}.png")
+        # Deliver to the owner privately, including when clicked on an inline message.
+        await bot.send_document(chat_id=user_id, document=png, caption=short_url, request_timeout=8)
+    except Exception:
+        await call.answer("Не удалось отправить QR-код. Откройте личный чат с ботом и попробуйте ещё раз.", show_alert=True)
+        return
+    await call.answer("QR-код отправлен в личные сообщения.")
+
 # HANDLERS: commands
 
 @dp.message(Command("start"))
@@ -540,6 +589,7 @@ async def cb_expiry(call: CallbackQuery):
         await call.message.edit_text(
             f"✅ Готово!\n\n🔗 {short_url}\n{expire_str}",
             parse_mode="HTML",
+            reply_markup=qr_keyboard(slug),
         )
     except Exception as e:
         await call.message.edit_text(f"❌ Ошибка: {e}")
@@ -653,6 +703,7 @@ async def cb_file_expiry(call: CallbackQuery):
         await call.message.edit_text(
             f"✅ Готово!\n\n🔗 {short_url}\n{expire_str}",
             parse_mode="HTML",
+            reply_markup=qr_keyboard(slug),
         )
     except Exception as e:
         await call.message.edit_text(f"❌ Ошибка: {e}")
@@ -751,12 +802,16 @@ async def cb_inline_expiry(call: CallbackQuery):
 
         await bot.edit_message_text(
             text=short_url,
-            inline_message_id=call.inline_message_id
+            inline_message_id=call.inline_message_id,
+            reply_markup=qr_keyboard(slug),
         )
 
         pm_text = f"✅ Готово!\n\n🔗 {short_url}\n{expire_str}"
         try:
-            await bot.send_message(chat_id=call.from_user.id, text=pm_text, parse_mode="HTML")
+            await bot.send_message(
+                chat_id=call.from_user.id, text=pm_text, parse_mode="HTML",
+                reply_markup=qr_keyboard(slug),
+            )
         except Exception:
             pass
 

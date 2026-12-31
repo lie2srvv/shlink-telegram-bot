@@ -6,6 +6,7 @@ Telegram bot that turns links and files into short URLs via [Shlink](https://shl
 
 - Shorten any link sent in a private chat or via inline mode
 - Upload files (documents, photos, videos, audio) and get a short link to download them
+- Generate a locally rendered, lossless PNG QR code from the **QR-код** button on any newly created short link, including file links and inline links; delivered privately to the link owner
 - Optional expiry: 1 day / 3 days / 7 days, or permanent (admin only)
 - Whitelist-based access control with an `/add` / `/remove` / `/db` admin panel
 - Background job that deletes expired files and cleans up dangling short links
@@ -20,7 +21,7 @@ Telegram bot that turns links and files into short URLs via [Shlink](https://shl
 ## Setup
 
 ```bash
-pip install aiogram aiohttp
+pip install -r requirements.txt
 
 cp .env.example .env
 # fill in .env with your bot token, Shlink API key/URL, domain, and your Telegram user id
@@ -46,6 +47,8 @@ python bot.py
 | `FILES_DIR`     | no       | Where uploaded files are stored (default: `/var/www/files`) |
 
 ## Notes
+
+- Existing installations: install the updated requirements before restarting the bot. QR codes require no external QR service or uploaded URL; expired/deleted links cannot be exported.
 
 - `users.json`, `files.json`, and `slugs.json` are created automatically in the working directory to persist the whitelist, uploaded files, and link ownership.
 - `MAX_FILE_SIZE` (50 MB by default) applies to non-admin users; edit the constant in `bot.py` to change it.
