@@ -205,16 +205,44 @@ def slug_from_url(url: str) -> str:
     return url.rstrip("/").split("/")[-1]
 
 async def get_short_link_info(slug: str) -> dict | None:
-    """Return link data from Shlink, or None if it doesn't exist (404)."""
+    """Return link data, or None only for Shlink's explicit short-url-not-found.
+
+    Callers remove local ownership on None. Any ambiguous, malformed, or
+    unsuccessful response must raise instead so that ownership is preserved.
+    """
     headers = {"X-Api-Key": SHLINK_API, "Accept": "application/json"}
     async with aiohttp.ClientSession() as session:
         async with session.get(
             f"{SHLINK_URL}/rest/v3/short-urls/{slug}",
             headers=headers,
+            allow_redirects=False,
         ) as resp:
             if resp.status == 200:
-                return await resp.json()
-            return None
+                info = await resp.json()
+                if (
+                    not isinstance(info, dict)
+                    or info.get("shortCode") != slug
+                    or not isinstance(info.get("shortUrl"), str)
+                    or not isinstance(info.get("longUrl"), str)
+                    or not isinstance(info.get("meta"), dict)
+                ):
+                    raise RuntimeError("Shlink returned invalid link data (HTTP 200).")
+                return info
+            if resp.status == 404:
+                # A reverse proxy or a wrong API route can also return 404.
+                # Only the documented Shlink v3 problem type proves absence.
+                try:
+                    problem = await resp.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    problem = None
+                if (
+                    isinstance(problem, dict)
+                    and problem.get("type") == "https://shlink.io/api/error/short-url-not-found"
+                    and problem.get("status") == 404
+                    and problem.get("shortCode", slug) == slug
+                ):
+                    return None
+            raise RuntimeError(f"Shlink link lookup failed (HTTP {resp.status}).")
 
 def _is_expired(info: dict) -> bool:
     valid_until = info.get("meta", {}).get("validUntil")
