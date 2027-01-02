@@ -91,6 +91,9 @@ def cleanup_expired_files() -> list[str]:
         ts = val["expire_ts"] if isinstance(val, dict) else val
         if ts is not None and ts < now:
             to_delete.append(fn)
+    # Persist retry eligibility before unlinking files or forgetting their records.
+    if to_delete:
+        mark_expired_file_links(to_delete)
     for fn in to_delete:
         path = FILES_DIR / fn
         if path.exists():
@@ -129,6 +132,22 @@ def remove_slug(slug: str) -> None:
     data = load_slugs_db()
     data.pop(slug, None)
     save_slugs_db(data)
+
+def mark_expired_file_links(filenames: list[str]) -> None:
+    """Remember file expiry across failed API calls and process restarts."""
+    if not filenames:
+        return
+    data = load_slugs_db()
+    changed = False
+    suffixes = tuple(f"/files/{fn}" for fn in filenames)
+    for entry in data.values():
+        if isinstance(entry, dict) and entry.get("long_url", "").endswith(suffixes):
+            if not entry.get("expired_file"):
+                entry["expired_file"] = True
+                changed = True
+    if changed:
+        save_slugs_db(data)
+
 
 # SHLINK API
 
@@ -188,18 +207,38 @@ async def create_short_link(long_url: str, days: int | None, max_attempts: int =
         f"Could not find a free slug in {max_attempts} attempts: {last_error}"
     )
 
+async def _is_missing_short_link(resp: aiohttp.ClientResponse, slug: str) -> bool:
+    if resp.status != 404:
+        return False
+    try:
+        problem = await resp.json()
+    except (aiohttp.ContentTypeError, ValueError):
+        return False
+    return (
+        isinstance(problem, dict)
+        and problem.get("type") == "https://shlink.io/api/error/short-url-not-found"
+        and problem.get("status") == 404
+        and problem.get("shortCode", slug) == slug
+    )
+
+
 async def delete_short_link(slug: str) -> None:
-    headers = {
-        "X-Api-Key": SHLINK_API,
-        "Accept": "application/json",
-    }
+    """Return only when Shlink confirms deletion or the link is already absent."""
+    headers = {"X-Api-Key": SHLINK_API, "Accept": "application/json"}
     async with aiohttp.ClientSession() as session:
         async with session.delete(
             f"{SHLINK_URL}/rest/v3/short-urls/{slug}",
             headers=headers,
+            allow_redirects=False,
         ) as resp:
-            if resp.status not in (200, 204):
-                raise RuntimeError(f"Failed to delete link: {resp.status}")
+            if resp.status == 204 or await _is_missing_short_link(resp, slug):
+                return
+            if resp.status != 200:
+                raise RuntimeError(f"Failed to delete link: HTTP {resp.status}")
+    # A proxy can return a generic HTTP 200. Verify absence before discarding ownership.
+    if await get_short_link_info(slug) is not None:
+        raise RuntimeError("Shlink did not confirm link deletion (HTTP 200).")
+
 
 def slug_from_url(url: str) -> str:
     return url.rstrip("/").split("/")[-1]
@@ -228,20 +267,8 @@ async def get_short_link_info(slug: str) -> dict | None:
                 ):
                     raise RuntimeError("Shlink returned invalid link data (HTTP 200).")
                 return info
-            if resp.status == 404:
-                # A reverse proxy or a wrong API route can also return 404.
-                # Only the documented Shlink v3 problem type proves absence.
-                try:
-                    problem = await resp.json()
-                except (aiohttp.ContentTypeError, ValueError):
-                    problem = None
-                if (
-                    isinstance(problem, dict)
-                    and problem.get("type") == "https://shlink.io/api/error/short-url-not-found"
-                    and problem.get("status") == 404
-                    and problem.get("shortCode", slug) == slug
-                ):
-                    return None
+            if await _is_missing_short_link(resp, slug):
+                return None
             raise RuntimeError(f"Shlink link lookup failed (HTTP {resp.status}).")
 
 def _is_expired(info: dict) -> bool:
@@ -259,49 +286,42 @@ async def cleanup_expired_slugs(deleted_filenames: list[str] | None = None) -> l
     Walk slugs.json and actually remove from Shlink (and the local DB) links that:
       - no longer exist in Shlink (deleted manually / out of sync),
       - expired via validUntil,
-      - point to a file that was just deleted because it expired.
+      - point to a file marked for cleanup because it expired.
+    Failed API deletions preserve ownership for later retries.
     Returns the list of removed slugs.
     """
+    mark_expired_file_links(deleted_filenames or [])
     data = load_slugs_db()
-    if not data:
-        return []
-
-    deleted_filenames = set(deleted_filenames or [])
     removed: list[str] = []
 
-    for slug in list(data.keys()):
+    for slug, entry in data.items():
         try:
             info = await get_short_link_info(slug)
         except Exception:
-            continue  # network/API unavailable, skip this round
+            continue  # network/API unavailable, retry on a subsequent pass
 
-        long_url = ""
-        val = data.get(slug)
-        if isinstance(val, dict):
-            long_url = val.get("long_url", "")
-        points_to_deleted_file = any(
-            long_url.endswith(f"/files/{fn}") for fn in deleted_filenames
+        # Do not let a stale file marker delete a link retargeted in Shlink.
+        points_to_expired_file = (
+            isinstance(entry, dict)
+            and entry.get("expired_file")
+            and info is not None
+            and info.get("longUrl") == entry.get("long_url")
         )
-
-        should_remove = False
-        if info is None:
-            should_remove = True
-        elif _is_expired(info):
-            should_remove = True
-        elif points_to_deleted_file:
-            should_remove = True
-
-        if not should_remove:
+        if info is not None and not (_is_expired(info) or points_to_expired_file):
             continue
 
+        # Another task may have updated the local record while the GET was running.
+        if load_slugs_db().get(slug) != entry:
+            continue
         if info is not None:
             try:
                 await delete_short_link(slug)
             except Exception:
-                pass  # may have been deleted concurrently, ignore
+                continue  # keep owner + persistent file-expiry marker for retry
 
-        remove_slug(slug)
-        removed.append(slug)
+        if load_slugs_db().get(slug) == entry:
+            remove_slug(slug)
+            removed.append(slug)
 
     return removed
 
@@ -417,7 +437,6 @@ async def cmd_list(msg: Message):
 
     lines = []
     domain_clean = SHLINK_DOMAIN.replace("https://", "").replace("http://", "")
-    db_updated = False
     dead_slugs = []
 
     for slug, long_url in user_slugs:
@@ -427,18 +446,22 @@ async def cmd_list(msg: Message):
             info = "unknown"  # network unavailable, show as-is without deleting
 
         if info is None:
-            dead_slugs.append(slug)
+            dead_slugs.append((slug, data.get(slug)))
             continue
 
         if isinstance(info, dict):
             if not long_url:
                 long_url = info.get("longUrl", "")
-                data[slug] = {
-                    "owner_id": msg.from_user.id,
-                    "short_url": f"{SHLINK_DOMAIN}/{slug}",
-                    "long_url": long_url,
-                }
-                db_updated = True
+                current = load_slugs_db()
+                if current.get(slug) == data.get(slug):
+                    stored = current[slug]
+                    current[slug] = {
+                        **(stored if isinstance(stored, dict) else {}),
+                        "owner_id": msg.from_user.id,
+                        "short_url": f"{SHLINK_DOMAIN}/{slug}",
+                        "long_url": long_url,
+                    }
+                    save_slugs_db(current)
 
         display_short_clean = f"{domain_clean}/{slug}"
         if long_url:
@@ -446,11 +469,9 @@ async def cmd_list(msg: Message):
         else:
             lines.append(f"• {display_short_clean}")
 
-    for slug in dead_slugs:
-        remove_slug(slug)
-
-    if db_updated:
-        save_slugs_db(data)
+    for slug, entry in dead_slugs:
+        if load_slugs_db().get(slug) == entry:
+            remove_slug(slug)
 
     if not lines:
         await wait_msg.edit_text("📭 У вас нет активных ссылок.")
@@ -525,15 +546,30 @@ async def cmd_delete(msg: Message):
 
     wait_msg = await msg.answer(f"🗑 Удаляю <code>{slug}</code>...", parse_mode="HTML")
 
-    files_data = load_files_db()
     deleted_file = False
     file_lookup_failed = False
+    filename = None
 
     try:
         info = await get_short_link_info(slug)
         long_url = info.get("longUrl", "") if info else ""
         if "/files/" in long_url:
-            filename = long_url.split("/files/")[-1]
+            candidate = long_url.split("/files/")[-1]
+            if candidate in load_files_db():
+                filename = candidate
+    except Exception:
+        file_lookup_failed = True
+
+    try:
+        await delete_short_link(slug)
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ Ошибка удаления ссылки: {e}")
+        return
+
+    # Keep the attachment intact if Shlink deletion failed.
+    if filename is not None:
+        try:
+            files_data = load_files_db()
             if filename in files_data:
                 path = FILES_DIR / filename
                 if path.exists():
@@ -541,17 +577,8 @@ async def cmd_delete(msg: Message):
                 del files_data[filename]
                 save_files_db(files_data)
                 deleted_file = True
-    except Exception:
-        # couldn't tell whether a file is attached, warn but don't block deletion
-        file_lookup_failed = True
-
-    try:
-        await delete_short_link(slug)
-    except Exception as e:
-        # if it's already gone from Shlink, just clean up the local DB
-        if "404" not in str(e):
-            await wait_msg.edit_text(f"❌ Ошибка удаления ссылки: {e}")
-            return
+        except Exception:
+            file_lookup_failed = True
 
     remove_slug(slug)
 
